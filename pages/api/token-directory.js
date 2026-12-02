@@ -1,3 +1,4 @@
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
 import { directoryIdentities, identityText } from "../../utils/directory-identity";
 
 const MAX_PAGE = 10000;
@@ -34,7 +35,7 @@ export default async function handler(req, res) {
     const pageRows = await r.json();
     if (!Array.isArray(pageRows)) throw Error("Invalid rows");
     const rows = pageRows.slice(0, size);
-    const count = null;
+    const count = page === 1 && pageRows.length === 0 ? 0 : null;
     const rpc = process.env.SOLANA_RPC_URL || (process.env.HELIUS_API_KEY ? "https://mainnet.helius-rpc.com/?api-key=" + encodeURIComponent(process.env.HELIUS_API_KEY) : "https://api.mainnet-beta.solana.com");
     const identities = await directoryIdentities(rows, rpc);
     // Index only newly recovered identity fields; never change risk/status/market data.

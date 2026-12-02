@@ -37,7 +37,7 @@ export default function DirectoryStats() {
     <section className="pfxDirectoryStats" aria-label="Évolution du répertoire Solana">
       <div className="pfxDirectoryStatsLabel">LE RÉPERTOIRE PFX EN CHIFFRES</div>
       <div className="pfxDirectoryStatsGrid">
-        <div><strong>{value(stats?.total)}</strong><span>Tokens Solana observés au total</span></div>
+        <div><strong>{value(stats?.total)}</strong><span>{stats?.totalEstimated ? "Tokens Solana observés au total (estimation)" : "Tokens Solana observés au total"}</span></div>
         <div><strong>{value(stats?.detected24h)}</strong><span>Premières détections sur les dernières 24 h</span></div>
       </div>
       <p>Des tokens observés par PFX, pas un décompte de toutes les créations sur Solana. Une première détection peut concerner un token plus ancien. Couverture partielle.</p>

@@ -339,7 +339,7 @@ export default function Radar() {
       .then(async response => {
         const data = await response.json();
         if (response.ok && data?.ok === true && Number.isSafeInteger(data.total) && data.total >= 0 && active) {
-          setTotalIndexed(data.total);
+          setTotalIndexed(data.totalEstimated ? null : data.total);
         }
       }).catch(() => {});
     fetch("/api/radar-72h", { cache: "no-store" })

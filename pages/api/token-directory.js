@@ -19,7 +19,7 @@ export default async function handler(req, res) {
   }
   const size = 25;
   const params = new URLSearchParams({ select: "mint,name,symbol,launch_platform,source,detected_at,liquidity_usd,volume_24h_usd,market_cap_usd,analysis_status",
-    chain_id: "eq.solana", order: "detected_at.desc,id.desc", limit: String(size), offset: String((page - 1) * size) });
+    chain_id: "eq.solana", order: "detected_at.desc,id.desc", limit: String(size + 1), offset: String((page - 1) * size) });
   if (snapshot) params.set("detected_at", "lte." + snapshot.toISOString());
   if (identified) params.set("and", '(name.not.is.null,symbol.not.is.null,name.neq."",symbol.neq."",name.neq."Token inconnu",symbol.neq."N/D")');
   if (q) {
@@ -29,12 +29,12 @@ export default async function handler(req, res) {
     params.set("or", `(name.ilike.${pattern},symbol.ilike.${pattern},mint.ilike.${pattern})`);
   }
   try {
-    const r = await fetch(url + "/rest/v1/pfx_radar_tokens?" + params, { headers: { apikey: key, Authorization: "Bearer " + key, Prefer: "count=exact" }, signal: AbortSignal.timeout(10000) });
+    const r = await fetch(url + "/rest/v1/pfx_radar_tokens?" + params, { headers: { apikey: key, Authorization: "Bearer " + key }, signal: AbortSignal.timeout(10000) });
     if (!r.ok) throw Error("Directory database unavailable");
-    const rows = await r.json();
-    if (!Array.isArray(rows)) throw Error("Invalid rows");
-    const countValue = Number((r.headers.get("content-range") || "").split("/")[1]);
-    const count = Number.isSafeInteger(countValue) && countValue >= 0 ? countValue : null;
+    const pageRows = await r.json();
+    if (!Array.isArray(pageRows)) throw Error("Invalid rows");
+    const rows = pageRows.slice(0, size);
+    const count = null;
     const rpc = process.env.SOLANA_RPC_URL || (process.env.HELIUS_API_KEY ? "https://mainnet.helius-rpc.com/?api-key=" + encodeURIComponent(process.env.HELIUS_API_KEY) : "https://api.mainnet-beta.solana.com");
     const identities = await directoryIdentities(rows, rpc);
     // Index only newly recovered identity fields; never change risk/status/market data.
@@ -65,7 +65,7 @@ export default async function handler(req, res) {
     });
     return res.status(200).json({ ok: true, source: "observed_sol_tokens", coverage: "partial", identifiedOnly: identified,
       page, pageSize: size, maxPage: MAX_PAGE, count, identityIndexingPending: tokens.filter(token => token.name !== "Nom non récupéré" && !token.nameSearchable).length, snapshot: snapshot?.toISOString() || rows[0]?.detected_at || null,
-      hasMore: page < MAX_PAGE && (count === null ? rows.length === size : page * size < count), tokens });
+      hasMore: page < MAX_PAGE && pageRows.length > size, tokens });
   } catch {
     return res.status(502).json({ ok: false, error: "Répertoire temporairement indisponible." });
   }

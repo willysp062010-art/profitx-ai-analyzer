@@ -1,4 +1,3 @@
-npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
 import { directoryIdentities, identityText } from "../../utils/directory-identity";
 
 const MAX_PAGE = 10000;

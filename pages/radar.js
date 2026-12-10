@@ -7,6 +7,13 @@ import PfxPoolStatus from "../components/PfxPoolStatus";
 import { readWatchlist, writeWatchlist, mergeWatchlist } from "../utils/watchlist";
 
 const REFRESH_INTERVAL = 60000;
+const ONE_DAY = 24 * 60 * 60 * 1000;
+
+function formatParisTime(value) {
+  return new Intl.DateTimeFormat("fr-FR", {
+    dateStyle: "medium", timeStyle: "short", timeZone: "Europe/Paris"
+  }).format(value);
+}
 const OFFICIAL_PFX_MINT = "6FwDVfnnETqUe2UrxZEeLA6u7Vo5Td2Nm79z7s38pump";
 const OFFICIAL_PFX_TOKEN = {
   mint: OFFICIAL_PFX_MINT,
@@ -298,62 +305,30 @@ export default function Radar() {
   const router = useRouter();
 
   const [source, setSource] = useState("live");
-  const [pumpTokens, setPumpTokens] = useState([]);
-  const [pumpLoading, setPumpLoading] = useState(false);
-  const [pumpError, setPumpError] = useState("");
-  const [pumpAccessRestricted, setPumpAccessRestricted] = useState(false);
-  const [pumpLoaded, setPumpLoaded] = useState(false);
-  const [pumpUpdatedAt, setPumpUpdatedAt] = useState(null);
-  async function loadPumpDiscovery() {
-    setPumpLoading(true);
-    setPumpError("");
-    setPumpAccessRestricted(false);
-    try {
-      const response = await fetch("/api/radar-discovery", { cache: "no-store" });
-      const data = await response.json();
-      if (!response.ok || data?.ok !== true || !Array.isArray(data?.tokens)) {
-        if (data?.status === "SOURCE_ACCESS_RESTRICTED") setPumpAccessRestricted(true);
-        throw new Error(data?.error || "Flux Pump.fun indisponible.");
-      }
-      setPumpTokens(data.tokens);
-      setPumpUpdatedAt(typeof data.updatedAt === "string" ? data.updatedAt : null);
-      setPumpLoaded(true);
-    } catch (error) {
-      setPumpError(error?.message || "Flux Pump.fun indisponible.");
-      setPumpLoaded(false);
-      setPumpTokens([]);
-      setPumpUpdatedAt(null);
-    } finally {
-      setPumpLoading(false);
-    }
-  }
-
   const [tokens, setTokens] = useState([]);
-  const [totalIndexed, setTotalIndexed] = useState(null);
+  const [statsRefresh, setStatsRefresh] = useState(0);
+  const [detected24h, setDetected24h] = useState(null);
   const [detected72h, setDetected72h] = useState(null);
-  const [detected72hError, setDetected72hError] = useState(false);
+  const [latestDetection, setLatestDetection] = useState(null);
+
   useEffect(() => {
-    let active = true;
-    // Load the expensive global count independently from interactive pagination.
-    fetch("/api/directory-stats")
-      .then(async response => {
+    const controller = new AbortController();
+    async function readCount(endpoint, field, setCount) {
+      try {
+        const response = await fetch(endpoint, { cache: "no-store", signal: controller.signal });
         const data = await response.json();
-        if (response.ok && data?.ok === true && Number.isSafeInteger(data.total) && data.total >= 0 && active) {
-          setTotalIndexed(data.totalEstimated ? null : data.total);
+        if (!response.ok || data?.ok !== true || !Number.isSafeInteger(data[field]) || data[field] < 0) {
+          throw new Error("Count unavailable");
         }
-      }).catch(() => {});
-    fetch("/api/radar-72h", { cache: "no-store" })
-      .then(async (response) => {
-        const data = await response.json();
-        if (!response.ok || data?.ok !== true || !Number.isSafeInteger(data.count) || data.count < 0) {
-          throw new Error("Unavailable");
-        }
-        return data.count;
-      })
-      .then((count) => { if (active) setDetected72h(count); })
-      .catch(() => { if (active) setDetected72hError(true); });
-    return () => { active = false; };
-  }, []);
+        if (!controller.signal.aborted) setCount(data[field]);
+      } catch {
+        if (!controller.signal.aborted) setCount("unavailable");
+      }
+    }
+    readCount("/api/directory-stats", "detected24h", setDetected24h);
+    readCount("/api/radar-72h", "count", setDetected72h);
+    return () => controller.abort();
+  }, [statsRefresh]);
 
   const [radarPage, setRadarPage] = useState(0);
   const [hasMorePages, setHasMorePages] = useState(false);
@@ -362,7 +337,7 @@ export default function Radar() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
-  const [lastUpdated, setLastUpdated] = useState(null);
+  const [marketReadAt, setMarketReadAt] = useState(null);
   const [autoRefresh, setAutoRefresh] = useState(false);
 
   const [search, setSearch] = useState("");
@@ -409,7 +384,10 @@ export default function Radar() {
       const snapshot = source === "live" && radarPage === 0 && resetSnapshot
         ? null
         : radarSnapshot.current;
-      if (manual) setRefreshing(true);
+      if (manual) {
+        setRefreshing(true);
+        if (source === "live" && radarPage === 0) setStatsRefresh((turn) => turn + 1);
+      }
       else setLoading(true);
 
       setError("");
@@ -477,12 +455,16 @@ export default function Radar() {
         setHasMorePages(source === "live" && result?.hasMore === true);
 
 
-        const updated =
-          timestamp(result?.updatedAt) ??
-          timestamp(result?.timestamp) ??
-          Date.now();
-
-        setLastUpdated(new Date(updated));
+        if (source === "live" && radarPage === 0) {
+          const latestRow = unique[0];
+          const detected = timestamp(latestRow?.detectedAt);
+          const readAt = timestamp(result?.updatedAt) ?? Date.now();
+          setLatestDetection(detected !== null && detected <= readAt
+            ? { at: detected, source: latestRow.source, stale: readAt - detected >= ONE_DAY }
+            : false);
+        } else if (source === "market") {
+          setMarketReadAt(timestamp(result?.updatedAt) ?? timestamp(result?.timestamp));
+        }
       } catch (err) {
         if (requestId !== activeRadarRequest.current) return;
         setError(
@@ -708,10 +690,8 @@ export default function Radar() {
                 PFX <span>RADAR</span>
               </h1>
               <p>
-                Détection de nouveaux tokens Solana via Helius,
-                surveillance du marché et présélection pour analyse.
-                Les données présentées ne constituent ni une prédiction
-                de prix ni une recommandation d&apos;achat.
+                Retrouvez les tokens repérés par PROFITX sur Solana ou explorez
+                une sélection de paires DEX pour lancer votre analyse.
               </p>
             </div>
 
@@ -725,28 +705,57 @@ export default function Radar() {
             </div>
           </section>
 
+          {source === "live" && (
+            <section className="radarOverview" aria-label="Résumé des détections">
+              <h2>Détections PROFITX</h2>
+              <p>Couverture partielle : ces chiffres comptent les tokens ajoutés à notre index, pas toutes les créations sur Solana.</p>
+              <dl className="radarCounts">
+                {[[24, detected24h], [72, detected72h]].map(([hours, count]) => (
+                  <div key={hours}>
+                    <dt>{hours} dernières heures</dt>
+                    <dd>{typeof count === "number" ? count.toLocaleString("fr-FR")
+                      : count === null ? "Calcul…" : "Indisponible"}</dd>
+                  </div>
+                ))}
+              </dl>
+              <div role="status" className={latestDetection?.stale ? "radarFreshness radarStale" : "radarFreshness"}>
+                <strong>{error && radarPage === 0 ? "Historique indisponible" : latestDetection?.stale
+                  ? "Aucune nouvelle détection enregistrée depuis au moins 24 h"
+                  : latestDetection ? "Dernière détection enregistrée"
+                  : latestDetection === null ? "Recherche de la dernière détection…"
+                  : "Date de dernière détection indisponible"}</strong>
+                {latestDetection && <span>
+                  {error && radarPage === 0 ? "Dernière détection connue : " : ""}
+                  {formatParisTime(latestDetection.at)} (Paris)
+                  {latestDetection.source === "solana_rpc" ? " · Rattrapage Solana"
+                    : latestDetection.source === "helius" ? " · Helius" : ""}
+                </span>}
+              </div>
+            </section>
+          )}
+
+          <section className="sourceSelector" aria-label="Vue du Radar">
+            <button type="button" className={source === "live" ? "sourceActive" : ""}
+              aria-pressed={source === "live"} onClick={() => changeSource("live")}>
+              Détections Solana
+            </button>
+            <button type="button" className={source === "market" ? "sourceActive" : ""}
+              aria-pressed={source === "market"} onClick={() => changeSource("market")}>
+              Activité du marché
+            </button>
+            <span>{source === "live"
+              ? "Historique de l’index PROFITX, du plus récent au plus ancien par défaut."
+              : "Sélection DexScreener, distincte des détections de l’index PROFITX."}</span>
+          </section>
+
           <section className="statusBar">
             <div className="statusLeft">
-              <span
-                className={`statusDot ${
-                  error ? "statusError" : "statusOnline"
-                }`}
-              />
               <div>
-                <strong>
-                  {error
-                    ? "RADAR TEMPORAIREMENT INDISPONIBLE"
-                    : loading
-                    ? "CHARGEMENT DU RADAR"
-                    : "RADAR OPÉRATIONNEL"}
-                </strong>
-                <span>
-                  {lastUpdated
-                    ? `Dernière mise à jour : ${lastUpdated.toLocaleTimeString(
-                        "fr-FR"
-                      )}`
-                    : "En attente des données"}
-                </span>
+                <strong>{error ? "LISTE INDISPONIBLE" : loading ? "CHARGEMENT DES TOKENS"
+                  : source === "market" ? "PAIRES DEX" : "TOKENS INDEXÉS"}</strong>
+                {source === "market" && !error && !loading && marketReadAt !== null && <span>
+                  Liste consultée le {formatParisTime(marketReadAt)} (Paris)
+                </span>}
               </div>
             </div>
 
@@ -759,7 +768,7 @@ export default function Radar() {
                     setAutoRefresh(event.target.checked)
                   }
                 />
-                Auto 60 s
+                Auto (60 s)
               </label>
 
               <button
@@ -774,127 +783,23 @@ export default function Radar() {
           </section>
 
           {source === "live" && (
-            <div className="onchainLine">
-              <span>
-                Couverture Radar : {tokens.length} token(s) affichables sur
-                {totalIndexed !== null ? " " + totalIndexed.toLocaleString("fr-FR") + " indexés dans PFX" : " les détections enregistrées dans PFX"}.
-                Le flux présente au maximum 100 enregistrements récents par requête, avant filtres.
-                Les filtres s'appliquent uniquement aux tokens chargés sur cette page ; le projet officiel PFX reste affiché séparément.
-                Sur cette page : {pageCoverage.pairsFound}/{pageCoverage.total} paires DEX retrouvées,
-                {pageCoverage.marketObserved}/{pageCoverage.total} avec liquidité chiffrée,
-                {pageCoverage.historicalSales}/{pageCoverage.total} avec ventes historiques observées (hors cas signalés comme restrictions ou gel),
-                {pageCoverage.securityChecked}/{pageCoverage.total} contrôles techniques Solana,
-                {pageCoverage.concentrationChecked}/{pageCoverage.total} contrôles de concentration.
-                Une absence de données n'est pas une preuve d'absence de marché ou de risque.
-                Les ventes historiques ne garantissent jamais la possibilité de revendre ses propres tokens.
-                Cette sélection n'est pas un recensement exhaustif des créations Solana
-                ou Pump.fun ; un token absent n'est pas nécessairement sûr ni inexistant.
-              </span>
-            </div>
+            <details className="radarDetails onchainLine">
+              <summary>Couverture, délais et vérifications</summary>
+              <p>Les filtres portent sur la page chargée, jusqu’à 100 tokens. Une recherche par nom, symbole ou mint consulte aussi le répertoire.</p>
+              <p>Sur cette page : {pageCoverage.pairsFound}/{pageCoverage.total} paires DEX retrouvées,
+                {" "}{pageCoverage.marketObserved} avec liquidité chiffrée, {pageCoverage.historicalSales} avec ventes observées,
+                {" "}{pageCoverage.securityChecked} contrôles techniques, {pageCoverage.concentrationChecked} contrôles de concentration.
+                {pageCoverage.namesMissing > 0 && ` Noms non récupérés : ${pageCoverage.namesMissing}.`}</p>
+              {detectionDelay.total > 0 && <p>
+                Délai création → indexation : calcul possible pour {detectionDelay.measured}/{detectionDelay.total} tokens chargés.
+                {detectionDelay.measured > 0 && <> Médiane : {formatDetectionDelay(detectionDelay.median)}.
+                  {" "}90 % de ces tokens ont été détectés en {formatDetectionDelay(detectionDelay.p90)} ou moins.</>}
+                {" "}Le délai inclut les entrées rattrapées, mais ne mesure pas les créations manquées.
+              </p>}
+              <p>Une détection n’est pas un audit. L’absence de données ne prouve pas l’absence de marché ou de risque.
+                Des ventes passées ne garantissent pas la revente.</p>
+            </details>
           )}
-
-          {source === "live" && (
-            <section className="onchainLine" aria-label="Couverture vérifiée du Radar">
-              <strong>Couverture vérifiée sur Solana</strong>
-              <p>Relevé du 18 novembre 2026 sur 48 blocs finalisés, du slot 470 967 386 au slot 470 967 433.</p>
-              <p>17 créations confirmées, dont 6 détectées automatiquement et 11 retrouvées par rattrapage. Les 17 sont présentes dans l’index.</p>
-              <p>Ce relevé est ponctuel. Le retard de couverture par rapport à Solana n’est pas mesuré en continu.</p>
-            </section>
-          )}
-
-          {source === "live" && detectionDelay.total > 0 && (
-            <section className="onchainLine" aria-label="Délai de détection sur cette page">
-              <strong>Délai entre la création et la première détection PFX</strong>
-              <p>{detectionDelay.measured} sur {detectionDelay.total} tokens ont deux dates exploitables.
-                {detectionDelay.measured > 0 && (
-                  <> Médiane : {formatDetectionDelay(detectionDelay.median)}.
-                    {" "}90 % détectés en {formatDetectionDelay(detectionDelay.p90)} ou moins.</>
-                )}
-              </p>
-              <p>Mesure sur les tokens chargés avant filtres, à partir de la date de création enregistrée et de la première indexation. Le délai inclut les entrées rattrapées. Les dates manquantes ou incohérentes sont écartées. Ce délai ne mesure pas les créations que le Radar a manquées.</p>
-            </section>
-          )}
-
-          {source === "live" && pageCoverage.namesMissing > 0 && <p role="status" className="onchainLine">
-            {pageCoverage.namesMissing} nom(s) non récupéré(s) sur cette page. Le mint est détecté, mais ses métadonnées ne sont pas encore disponibles auprès des sources consultées. Cela ne signifie pas que le token n’a pas de nom et ne constitue pas un verdict de risque.
-          </p>}
-          <section className="riskGlobalBanner" aria-label="Découverte Pump.fun">
-            <strong>CRÉATIONS RÉCENTES PUMP.FUN · DÉCOUVERTE NON AUDITÉE</strong>
-            <p>
-              Échantillon limité aux créations récentes renvoyées par Pump.fun.
-              Ce flux ne garantit ni liquidité, ni revente possible, ni sécurité.
-              Il ne modifie pas les scores du Radar Helius ou du Radar marché.
-            </p>
-            <button type="button" className="refreshButton" onClick={loadPumpDiscovery} disabled={pumpLoading}>
-              {pumpLoading ? "CHARGEMENT..." : pumpLoaded ? "ACTUALISER PUMP.FUN" : "AFFICHER LES CRÉATIONS PUMP.FUN"}
-            </button>
-            {pumpError && <p role="alert">{pumpError} Les anciennes données ne sont pas présentées comme actuelles.</p>}
-            {pumpAccessRestricted && (
-              <p>Pour continuer les découvertes Solana, utilisez le flux Helius ci-dessous. Les données de marché DexScreener restent disponibles dans l’onglet Radar marché.</p>
-            )}
-            {pumpLoaded && !pumpError && (
-              <p>Échantillon reçu : {pumpUpdatedAt && !Number.isNaN(Date.parse(pumpUpdatedAt)) ? new Date(pumpUpdatedAt).toLocaleString("fr-FR") : "date indisponible"}. L’heure de réception ne garantit pas la fraîcheur de chaque token.</p>
-            )}
-            {pumpLoaded && !pumpError && (
-              <div style={{ marginTop: 16 }}>
-                <p>{pumpTokens.length} token(s) retourné(s), non vérifiés. Cliquez sur un mint pour lancer son analyse.</p>
-                <div style={{ display: "grid", gap: 8, maxHeight: 360, overflowY: "auto" }}>
-                  {pumpTokens.map((coin) => (
-                    <div key={coin.mint} style={{ padding: 10, border: "1px solid #566", borderRadius: 8 }}>
-                      <strong>{coin.name || "Sans nom"} ({coin.symbol || "?"})</strong>
-                      <div style={{ overflowWrap: "anywhere", fontSize: 12 }}>{coin.mint}</div>
-                      <div style={{ fontSize: 12 }}>Non vérifié · Liquidité inconnue · Revente non vérifiée</div>
-                      <button type="button" className="refreshButton" onClick={() => router.push("/?mint=" + encodeURIComponent(coin.mint))}>
-                        OUVRIR DANS ANALYZER
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </section>
-
-          <section className="riskGlobalBanner" aria-label="Détections Solana sur 72 heures">
-            <strong>DÉTECTIONS SOLANA · 72 DERNIÈRES HEURES</strong>
-            <p role="status">
-              {detected72h !== null
-                ? detected72h.toLocaleString("fr-FR") + " tokens détectés et enregistrés dans l’index PROFITX AI."
-                : detected72hError ? "Statistique temporairement indisponible." : "Calcul du nombre de détections..."}
-            </p>
-            <p>Ce chiffre correspond aux dates de détection dans notre index, pas au nombre de créations vérifiées sur la blockchain.</p>
-          </section>
-
-          <section className="sourceSelector">
-            <button
-              type="button"
-              className={source === "live" ? "sourceActive" : ""}
-              onClick={() => changeSource("live")}
-            >
-              HELIUS · NOUVEAUX TOKENS
-            </button>
-            <button
-              type="button"
-              className={source === "market" ? "sourceActive" : ""}
-              onClick={() => changeSource("market")}
-            >
-              RADAR MARCHÉ · EXISTANT
-            </button>
-            <span>
-              {source === "live"
-                ? "Détections Helius enregistrées dans Supabase — données non auditées"
-                : "Signaux du moteur Radar historique"}
-            </span>
-          </section>
-
-          <section className="riskGlobalBanner" role="note">
-            <strong>⚠ ALERTE PROFITX — NE CONFONDEZ PAS DÉTECTION ET FIABILITÉ</strong>
-            <p>
-              Un token nouvellement détecté n'est pas audité. Un avertissement orange
-              signifie que des données essentielles manquent ; un avertissement rouge
-              repose sur un signal défavorable observé. Aucun de ces signaux ne prouve
-              à lui seul une arnaque. Vérifiez toujours avant d'investir.
-            </p>
-          </section>
 
           <section className="controls">
             <div className="searchBox">
@@ -1047,7 +952,7 @@ export default function Radar() {
                 {searchQuery.length >= 2
                   ? "Aucun autre token parmi les résultats disponibles ne correspond aux critères sélectionnés."
                   : "Aucun autre token chargé sur cette page ne correspond aux critères sélectionnés."}
-                Modifiez les filtres{source === "live" ? " ou consultez une autre page du flux Helius" : ""}.
+                Modifiez les filtres{source === "live" ? " ou consultez une autre page de l’index" : ""}.
                 Ce résultat ne prouve pas l’absence de tokens correspondants sur Solana.
                 Le mint PFX déclaré reste accessible en tête de page.
               </p>
@@ -1145,7 +1050,7 @@ export default function Radar() {
                         integer(token.transactions24h),
                       ],
                       source === "live"
-                        ? ["ÂGE DU TOKEN SELON HELIUS", ageSince(token.onchainCreationTime)]
+                        ? ["ÂGE DEPUIS LA CRÉATION", ageSince(token.onchainCreationTime)]
                         : ["ÂGE DE LA PAIRE DEX", ageSince(token.pairCreationTime)],
                     ].map(([label, value]) => (
                       <div className="metric" key={label}>
@@ -1182,17 +1087,6 @@ export default function Radar() {
                     </div>
                   )}
 
-                  {source === "live" && token.marketDexId?.toLowerCase() === "pumpfun" && (
-                    <div className="onchainLine">
-                      <span>
-                        Marché Pump.fun détecté via DexScreener : les transactions observées
-                        ne prouvent ni une migration vers Raydium ni la présence d'une
-                        liquidité DEX librement retirable. Les réserves réelles et virtuelles
-                        de la courbe de bonding ne sont pas vérifiées par ce contrôle.
-                      </span>
-                    </div>
-                  )}
-
                   {source === "live" && (
                     <div className="onchainLine">
                       <span>
@@ -1200,7 +1094,7 @@ export default function Radar() {
                           ? "Création sur Solana : date non confirmée"
                           : token.onchainCreationTime > Date.now()
                             ? "Création sur Solana : date future à vérifier"
-                            : `${token.source === "solana_rpc" ? "Créé sur Solana le" : "Création signalée par Helius le"} ${new Date(token.onchainCreationTime).toLocaleString("fr-FR")}`}
+                            : `Création enregistrée le ${new Date(token.onchainCreationTime).toLocaleString("fr-FR")}`}
                       </span>
                     </div>
                   )}
@@ -1218,8 +1112,7 @@ export default function Radar() {
                   {source === "live" && token.liquidityVerification !== "dexscreener_live_pair" && (
                     <div className="onchainLine">
                       <span>
-                        Aucune liquidité DEX confirmée pour ce token. S'il est encore sur une bonding curve Pump.fun,
-                        la liquidité virtuelle éventuelle ne représente pas une réserve DEX disponible pour la revente.
+                        Aucune liquidité DEX confirmée pour ce token. Une réserve virtuelle ne constitue pas une liquidité DEX disponible pour la revente.
                       </span>
                     </div>
                   )}
@@ -1388,8 +1281,8 @@ export default function Radar() {
               <span className="methodNumber">01</span>
               <strong>DÉTECTION</strong>
               <p>
-                Helius détecte de nouveaux tokens Solana et
-                les enregistre dans Supabase.
+                Le Radar présente les détections enregistrées par PROFITX,
+                y compris celles retrouvées par rattrapage.
               </p>
             </div>
             <div>
@@ -1576,6 +1469,31 @@ export default function Radar() {
           font-weight: 900;
           box-shadow: 0 0 40px rgba(33,242,139,.2);
         }
+        .radarOverview {
+          border: 1px solid rgba(0, 229, 255, .26);
+          background: #090e1b;
+          border-radius: 18px;
+          padding: clamp(14px, 3vw, 24px);
+          margin-bottom: 16px;
+        }
+        .radarOverview h2 { margin: 0 0 4px; font-size: 1.35rem; }
+        .radarOverview p { color: #b7c5d6; margin: 0; line-height: 1.5; }
+        .radarCounts {
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 12px;
+          margin: 14px 0;
+        }
+        .radarCounts div { background: #03050c; border-radius: 12px; padding: 10px 12px; }
+        .radarCounts dt { color: #b7c5d6; font-size: .9rem; }
+        .radarCounts dd { margin: 4px 0 0; color: #e7edf5; font-size: clamp(1rem, 3vw, 1.8rem); font-weight: 700; }
+        .radarFreshness { border-left: 3px solid #00e5ff; padding: 6px 10px; display: grid; gap: 3px; }
+        .radarFreshness span { color: #b7c5d6; }
+        .radarStale { border-color: #ffba68; color: #ffcc96; }
+        .radarDetails { margin: 0 0 14px; }
+        .radarDetails summary { cursor: pointer; min-height: 44px; align-content: center; }
+        .radarDetails p { margin: 6px 0 10px; }
+
         .statusBar {
           display: flex;
           align-items: center;
